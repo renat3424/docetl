@@ -523,6 +523,12 @@ const SettingsModal: React.FC<SettingsModalProps> = React.memo(
             <DialogTitle>{opName}</DialogTitle>
             <DialogDescription>
               Add or modify additional arguments for this {opType} operation.
+              {["map", "parallel_map"].includes(opType) && (
+                <span className="block my-2">
+                  Set <code>max_concurrency</code> to a positive integer to
+                  limit simultaneous LLM calls for this operation.
+                </span>
+              )}
               For example, to set LiteLLM completion arguments, use
               litellm_completion_kwargs as the key and {`{"temperature": 0}`} as
               the value. See{" "}

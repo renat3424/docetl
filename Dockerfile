@@ -26,6 +26,7 @@ RUN uv venv && \
 
 COPY docetl/ ./docetl/
 COPY server/ ./server/
+RUN uv pip install --python .venv/bin/python -r server/database-requirements.txt
 RUN touch README.md && \
     uv pip install --python .venv/bin/python --no-deps -e .
 

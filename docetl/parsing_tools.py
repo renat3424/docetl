@@ -106,8 +106,6 @@ def xlsx_to_string(
     """
     Convert an Excel file to a string representation or a list of string representations.
 
-    Formula cells are read as the values saved with the file.
-
     Args:
         filename (str): Path to the xlsx file.
         orientation (str): Either "row" or "col" for cell arrangement.
@@ -120,7 +118,7 @@ def xlsx_to_string(
     """
     import openpyxl
 
-    wb = openpyxl.load_workbook(filename, data_only=True)
+    wb = openpyxl.load_workbook(filename)
 
     def process_sheet(sheet):
         header_row = [cell.value for cell in sheet[1]]

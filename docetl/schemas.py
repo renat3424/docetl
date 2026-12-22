@@ -9,7 +9,6 @@ from .operations import (
     add_uuid,
     cluster,
     code_operations,
-    decide,
     equijoin,
     extract,
     filter,
@@ -34,7 +33,6 @@ ClusterOp = cluster.ClusterOperation.schema
 CodeFilterOp = code_operations.CodeFilterOperation.schema
 CodeMapOp = code_operations.CodeMapOperation.schema
 CodeReduceOp = code_operations.CodeReduceOperation.schema
-DecideOp = decide.DecideOperation.schema
 EquijoinOp = equijoin.EquijoinOperation.schema
 ExtractOp = extract.ExtractOperation.schema
 FilterOp = filter.FilterOperation.schema
@@ -60,7 +58,6 @@ OpType = (
     | CodeFilterOp
     | CodeMapOp
     | CodeReduceOp
-    | DecideOp
     | EquijoinOp
     | ExtractOp
     | FilterOp
@@ -90,7 +87,6 @@ __all__ = [
     "CodeMapOp",
     "CodeReduceOp",
     "Dataset",
-    "DecideOp",
     "EquijoinOp",
     "ExtractOp",
     "FilterOp",

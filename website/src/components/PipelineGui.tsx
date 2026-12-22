@@ -1,5 +1,6 @@
 import React, { useState, useCallback, useEffect, useRef } from "react";
 import { Operation, File } from "@/app/types";
+import { databaseInput, Jobs, JobReview, prepareJob } from "./DatabasePipeline";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -270,6 +271,8 @@ const PipelineGUI: React.FC = () => {
     onRequestDecompositionRef,
   } = usePipelineContext();
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [jobsOpen, setJobsOpen] = useState(false);
+  const [review, setReview] = useState<ReturnType<typeof prepareJob> | null>(null);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const handleCardExpandedChange = useCallback((id: string, expanded: boolean) => {
     setExpandedCards((prev) => ({ ...prev, [id]: expanded }));
@@ -723,6 +726,8 @@ const PipelineGUI: React.FC = () => {
         // Get the latest API keys from context
         const currentApiKeys = apiKeys;
 
+        const databaseJob = !!currentFile?.database?.target && sampleSize == null;
+        const datasetPath = await databaseInput(currentFile, namespace, sampleSize);
         const response = await fetch("/api/writePipelineConfig", {
           method: "POST",
           headers: {
@@ -730,7 +735,8 @@ const PipelineGUI: React.FC = () => {
           },
           body: JSON.stringify({
             default_model: defaultModel,
-            data: { path: currentFile?.path || "" },
+            databaseJob,
+            data: { path: datasetPath },
             operations,
             operation_id: lastOperation.id,
             name: pipelineName,
@@ -748,7 +754,12 @@ const PipelineGUI: React.FC = () => {
           throw new Error(await response.text());
         }
 
-        const { filePath, inputPath, outputPath } = await response.json();
+        const { filePath, inputPath, outputPath, config } = await response.json();
+        if (databaseJob) {
+          setReview(prepareJob(currentFile.database, operations, config, pipelineName));
+          setIsLoadingOutputs(false);
+          return;
+        }
 
         setOutput({
           operationId: lastOperation.id,
@@ -1280,6 +1291,11 @@ const PipelineGUI: React.FC = () => {
               </Button>
 
               <div className="flex space-x-2 border-l pl-3">
+                <Jobs open={jobsOpen} toggle={setJobsOpen} />
+                {review && <JobReview initial={review} close={(started) => {
+                  setReview(null);
+                  if (started) setJobsOpen(true);
+                }} />}
                 <Button
                   size="sm"
                   variant="destructive"

@@ -481,6 +481,8 @@ ConsoleContent.displayName = "ConsoleContent";
 
 // Main Output component
 export const Output = memo(() => {
+  const { currentFile } = usePipelineContext();
+  const databaseExport = !!currentFile?.database;
   const { output, isLoadingOutputs, isDecomposing, sampleSize, operations } =
     useOutputContext();
   const operation = useOperation(output?.operationId);
@@ -548,6 +550,10 @@ export const Output = memo(() => {
       const csvContent = parser.parse(outputs);
 
       const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      if (databaseExport && (outputs.length > 50000 || blob.size > 100000000)) {
+        window.alert("CSV export exceeds 50,000 rows or 100 MB. Choose a database job or a smaller selection.");
+        return;
+      }
       const link = document.createElement("a");
       if (link.download !== undefined) {
         const url = URL.createObjectURL(blob);
@@ -561,7 +567,7 @@ export const Output = memo(() => {
     } catch (err) {
       console.error("Error converting to CSV:", err);
     }
-  }, [outputs]);
+  }, [outputs, databaseExport]);
 
   const handleTabChange = useCallback((value: string) => {
     setActiveTab(value);

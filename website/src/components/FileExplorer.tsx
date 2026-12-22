@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { DatabaseWizard } from "./DatabasePipeline";
 import {
   FileText,
   Upload,
@@ -235,6 +236,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 }) => {
   const { toast } = useToast();
   const [isUploadDialogOpen, setIsUploadDialogOpen] = useState(false);
+  const [databaseOpen, setDatabaseOpen] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<FileList | null>(null);
   const [isConverting, setIsConverting] = useState(false);
   const [draggedFiles, setDraggedFiles] = useState<number>(0);
@@ -607,6 +609,9 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => setDatabaseOpen(true)}>
+              <Database className="mr-2 h-4 w-4" /> Database Pipeline
+            </DropdownMenuItem>
             <DropdownMenuItem onSelect={(e) => e.preventDefault()}>
               <div className="flex items-center w-full">
                 <Input
@@ -1213,6 +1218,10 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         </AlertDialog>
       )}
 
+      {databaseOpen && (
+        <DatabaseWizard namespace={namespace} close={() => setDatabaseOpen(false)}
+          select={(file) => { onFileUpload(file); setCurrentFile(file); }} />
+      )}
       {isRemoteDatasetDialogOpen && (
         <RemoteDatasetDialog
           isOpen={isRemoteDatasetDialogOpen}

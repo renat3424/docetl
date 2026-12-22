@@ -20,7 +20,6 @@ from docetl.schemas import (
     CodeMapOp,
     CodeReduceOp,
     Dataset,
-    DecideOp,
     EquijoinOp,
     ExtractOp,
     FilterOp,
@@ -330,7 +329,6 @@ class Pipeline:
 __all__ = [
     "Pipeline",
     "Dataset",
-    "DecideOp",
     "AddUuidOp",
     "ClusterOp",
     "CodeFilterOp",

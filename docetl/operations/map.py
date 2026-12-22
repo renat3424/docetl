@@ -5,6 +5,7 @@ The `MapOperation` and `ParallelMapOperation` classes are subclasses of `BaseOpe
 import asyncio
 import base64
 import copy
+from threading import BoundedSemaphore
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
@@ -36,6 +37,7 @@ from docetl.utils import (
 class MapOperation(BaseOperation):
     class schema(BaseOperation.schema):
         type: str = "map"
+        max_concurrency: int | None = Field(default=None, gt=0)
         output: dict[str, Any] | None = None
         prompt: str | None = None
         model: str | None = None
@@ -347,6 +349,14 @@ Reference anchors:"""
         self, input_data: list[dict], operation_config: dict[str, Any]
     ) -> tuple[list[dict], float]:
         limit_value = operation_config.get("limit")
+        concurrency = operation_config.get("max_concurrency")
+        slots = BoundedSemaphore(int(concurrency)) if concurrency else None
+
+        def limited_call(fn, *args, **kwargs):
+            if slots is None:
+                return fn(*args, **kwargs)
+            with slots:
+                return fn(*args, **kwargs)
 
         # Check if there's no prompt and only drop_keys
         if "prompt" not in operation_config and "drop_keys" in operation_config:
@@ -466,7 +476,8 @@ Reference anchors:"""
 
             if self.runner.is_cancelled:
                 raise asyncio.CancelledError("Operation was cancelled")
-            llm_result = self.runner.api.call_llm(
+            llm_result = limited_call(
+                self.runner.api.call_llm,
                 operation_config.get("model", self.default_model),
                 "map",
                 messages,
@@ -540,7 +551,8 @@ Reference anchors:"""
                 )
 
                 # Issue the batch call
-                llm_result = self.runner.api.call_llm_batch(
+                llm_result = limited_call(
+                    self.runner.api.call_llm_batch,
                     operation_config.get("model", self.default_model),
                     "batch map",
                     [{"role": "user", "content": batch_prompt}],
@@ -629,6 +641,8 @@ Reference anchors:"""
             return [], 0.0
 
         worker_limit = self.max_batch_size or self.max_threads or 1
+        if concurrency:
+            worker_limit = int(concurrency) if batch_size == 1 else min(worker_limit, int(concurrency))
         window_size = (
             total_batches
             if limit_value is None
@@ -720,6 +734,7 @@ Reference anchors:"""
 class ParallelMapOperation(BaseOperation):
     class schema(BaseOperation.schema):
         type: str = "parallel_map"
+        max_concurrency: int | None = Field(default=None, gt=0)
         prompts: list[dict[str, Any]] | None = None
         output: dict[str, Any] | None = None
         drop_keys: list[str] | None = None
@@ -931,7 +946,8 @@ class ParallelMapOperation(BaseOperation):
             )[0]
             return output, prompt, response.total_cost
 
-        with ThreadPoolExecutor(max_workers=self.max_threads) as executor:
+        workers = int(self.config.get("max_concurrency") or self.max_threads)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
             if "prompts" in self.config:
                 # Create all futures at once
                 all_futures = [

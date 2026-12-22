@@ -1,4 +1,5 @@
 export type File = {
+  database?: import("@/components/DatabasePipeline").DatabaseConfig;
   name: string;
   path: string;
   type: "json" | "document" | "pipeline-yaml";

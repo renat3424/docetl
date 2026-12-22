@@ -397,7 +397,6 @@ export function generatePipelineConfig(
   const sanitizedConfig = sanitizeForYaml(pipelineConfig, "pipelineConfig");
   const yamlString = yaml.dump(sanitizedConfig);
 
-  console.log(yamlString);
 
   return {
     yamlString,

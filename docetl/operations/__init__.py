@@ -5,7 +5,6 @@ from docetl.operations.code_operations import (
     CodeMapOperation,
     CodeReduceOperation,
 )
-from docetl.operations.decide import DecideOperation
 from docetl.operations.equijoin import EquijoinOperation
 from docetl.operations.filter import FilterOperation
 from docetl.operations.gather import GatherOperation
@@ -30,7 +29,6 @@ mapping = {
     "code_filter": CodeFilterOperation,
     "code_map": CodeMapOperation,
     "code_reduce": CodeReduceOperation,
-    "decide": DecideOperation,
     "equijoin": EquijoinOperation,
     "filter": FilterOperation,
     "gather": GatherOperation,

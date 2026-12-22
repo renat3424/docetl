@@ -24,6 +24,7 @@ export async function POST(request: Request) {
       apiKeys,
       optimizerModel,
       extraPipelineSettings,
+      databaseJob,
     } = await request.json();
 
     if (!name) {
@@ -54,6 +55,8 @@ export async function POST(request: Request) {
       optimizerModel,
       extraPipelineSettings
     );
+
+    if (databaseJob) return NextResponse.json({ config: yamlString });
 
     // Use the FastAPI endpoint to write the pipeline config
     const response = await fetch(`${FASTAPI_URL}/fs/write-pipeline-config`, {

@@ -31,6 +31,15 @@ app.include_router(pipeline.router)
 app.include_router(convert.router)
 app.include_router(filesystem.router, prefix="/fs")
 
+try:
+    from server.app.routes import database
+except ModuleNotFoundError as exc:
+    if exc.name not in {"cryptography", "cryptography.fernet"}:
+        raise
+    print("Database jobs disabled. Install server/database-requirements.txt")
+else:
+    app.include_router(database.router)
+
 @app.get("/")
 async def root():
     return {"message": "DocETL API is running"}
