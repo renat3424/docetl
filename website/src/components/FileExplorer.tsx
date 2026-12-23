@@ -602,7 +602,8 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           <Folder className="mr-2" size={14} />
           FILES
         </h2>
-        <DropdownMenu>
+        {/* Only the dialog should lock outside clicks while the menu animates out. */}
+        <DropdownMenu modal={false}>
           <DropdownMenuTrigger asChild>
             <Button variant="outline" size="icon" className="h-8 w-8">
               <Upload size={14} />
