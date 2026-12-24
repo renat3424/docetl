@@ -13,6 +13,7 @@ import type { File, Operation } from "@/app/types";
 const control = "border bg-background rounded-md p-2 min-w-0 w-full text-sm";
 const grid = "grid grid-cols-2 gap-3";
 const blankSource = {
+  partition: null as Partition | null,
   profile: "",
   table: "",
   columns: [] as string[],
@@ -40,7 +41,305 @@ const blankConnection = {
   password: "",
   secure: true,
 };
+type Partition = {
+  kind: "date" | "number" | "hash" | "keyset";
+  columns: string[];
+  start: string;
+  end: string;
+  size: number;
+  minimum: number;
+  preview: number;
+  groups: string[];
+};
+const defaults = {
+  buffer_mb: 2048,
+  reserve_mb: 5120,
+  prefetch: true,
+  cost_limit: null as number | null,
+};
+type Plan = {
+  strategy: string;
+  estimated?: number;
+  first?: string;
+  last?: string;
+};
+
+function PartitionPanel({
+  source,
+  change,
+  sql,
+  names,
+  insert,
+  engine,
+}: {
+  source: typeof blankSource;
+  change: (p: Partition | null) => void;
+  sql: boolean;
+  names: string[];
+  insert: () => void;
+  engine: string;
+}) {
+  const p = source.partition;
+  const [table, setTable] = useState("");
+  const [report, setReport] = useState("");
+  const [checking, setChecking] = useState(false);
+  useEffect(() => {
+    setReport("");
+  }, [source, table]);
+  function edit(patch: Partial<Partition>) {
+    change({ ...p, ...patch });
+  }
+  const hash = p?.kind === "hash",
+    date = p?.kind === "date",
+    keyset = p?.kind === "keyset";
+  const units = date ? "minutes" : keyset ? "rows" : "IDs";
+  async function audit() {
+    setChecking(true);
+    try {
+      const result = await api("audit", {
+        profile: source.profile,
+        table: sql ? table : source.table,
+        partition: p,
+      });
+      setReport(result.message);
+    } catch (e) {
+      setReport(e.message);
+    } finally {
+      setChecking(false);
+    }
+  }
+  return (
+    <section className="space-y-3 rounded-lg border p-3">
+      <label className="block font-medium">
+        Source extraction
+        <select
+          className={control}
+          value={p?.kind || ""}
+          onChange={(e) => {
+            const kind = e.target.value as Partition["kind"];
+            change(
+              kind
+                ? {
+                    kind,
+                    columns:
+                      kind === "date" && source.date ? [source.date] : [],
+                    start: "",
+                    end: "",
+                    size: {
+                      date: 1440,
+                      number: 100000,
+                      hash: 100,
+                      keyset: 5000,
+                    }[kind],
+                    minimum: 1,
+                    preview: 0,
+                    groups: [],
+                  }
+                : null,
+            );
+          }}
+        >
+          <option value="">Single query</option>
+          <option value="date">Date ranges</option>
+          <option value="number">Integer ranges</option>
+          {!sql && (
+            <option value="keyset">Keyset pages · unique integer ID</option>
+          )}
+          {engine === "clickhouse" && (
+            <option value="hash">ClickHouse hash buckets</option>
+          )}
+        </select>
+      </label>
+      {p && (
+        <>
+          {sql ? (
+            <>
+              <label className="block">
+                {hash
+                  ? "Hash columns, separated by commas"
+                  : "Partition column"}
+                <input
+                  className={control}
+                  placeholder={
+                    date ? "threadStartTime" : hash ? "rbsId, threadId" : "id"
+                  }
+                  value={p.columns.join(",")}
+                  onChange={(e) =>
+                    edit({
+                      columns: e.target.value
+                        .split(",")
+                        .map((x) => x.trimStart()),
+                    })
+                  }
+                />
+              </label>
+              <Button
+                size="sm"
+                variant="outline"
+                type="button"
+                onClick={insert}
+              >
+                Insert partition filter
+              </Button>
+              <p className="text-xs text-muted-foreground">
+                Place the cursor in the source WHERE clause before aggregation.
+                Join the filter with AND. Check that grouping, sorting and
+                limits make sense separately for each partition.
+              </p>
+            </>
+          ) : hash ? (
+            <div className="max-h-32 overflow-auto">
+              Hash columns
+              {names.map((k) => (
+                <label className="block" key={k}>
+                  <input
+                    type="checkbox"
+                    checked={p.columns.includes(k)}
+                    onChange={(e) =>
+                      edit({
+                        columns: e.target.checked
+                          ? [...p.columns, k]
+                          : p.columns.filter((x) => x !== k),
+                      })
+                    }
+                  />{" "}
+                  {k}
+                </label>
+              ))}
+            </div>
+          ) : (
+            <Select
+              label={
+                keyset
+                  ? "Unique integer ID (include in selected columns)"
+                  : "Partition column"
+              }
+              options={names}
+              value={p.columns[0] || ""}
+              change={(k) => edit({ columns: [k] })}
+            />
+          )}
+          {hash ? (
+            <p className="text-xs">
+              Buckets keep identical keys together. Each query may scan the
+              entire table.
+            </p>
+          ) : (
+            <>
+              <div className={grid}>
+                {(["start", "end"] as const).map((k) => (
+                  <label key={k}>
+                    {k === "start" ? "Start (inclusive)" : "End (exclusive)"}
+                    <input
+                      type={date ? "datetime-local" : "text"}
+                      className={control}
+                      value={p[k]}
+                      onChange={(e) => edit({ [k]: e.target.value })}
+                    />
+                  </label>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {date ? "Use database local time. " : ""}Use a fixed range of
+                completed data. Null keys are excluded.{" "}
+                {keyset
+                  ? "Select a stable unique ID."
+                  : "Use a key shared by every row of each group."}
+              </p>
+            </>
+          )}
+          <div className={grid}>
+            <label>
+              {hash ? "Buckets" : "Initial " + units}
+              <input
+                className={control}
+                type="number"
+                min={1}
+                value={p.size}
+                onChange={(e) => edit({ size: +e.target.value })}
+              />
+            </label>
+            {!hash && (
+              <label>
+                Minimum {units}
+                <input
+                  className={control}
+                  type="number"
+                  min={1}
+                  value={p.minimum}
+                  onChange={(e) => edit({ minimum: +e.target.value })}
+                />
+              </label>
+            )}
+            {!keyset && (
+              <label>
+                Preview partition (from 1)
+                <input
+                  className={control}
+                  type="number"
+                  min={1}
+                  value={p.preview + 1}
+                  onChange={(e) => edit({ preview: +e.target.value - 1 })}
+                />
+              </label>
+            )}
+          </div>
+          <details className="space-y-2">
+            <summary className="cursor-pointer">Check source keys</summary>
+            <p className="text-xs">
+              Optional check across the underlying table. It can scan the entire
+              table and ignores query filters. A view can be used to narrow the
+              check.
+            </p>
+            {sql && (
+              <label>
+                Underlying table in this database
+                <input
+                  className={control}
+                  value={table}
+                  onChange={(e) => setTable(e.target.value)}
+                />
+              </label>
+            )}
+            {!keyset && (
+              <label>
+                Optional group columns
+                <input
+                  placeholder="rbsId, threadId"
+                  className={control}
+                  value={p.groups.join(",")}
+                  onChange={(e) =>
+                    edit({
+                      groups: e.target.value
+                        ? e.target.value.split(",").map((s) => s.trimStart())
+                        : [],
+                    })
+                  }
+                />
+              </label>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={checking}
+              onClick={audit}
+            >
+              {checking ? "Checking…" : "Check keys"}
+            </Button>
+            {report && <p role="status">{report}</p>}
+          </details>
+          <p className="text-xs">
+            Preview and Sample read one partition. Run with All starts at the
+            beginning. Partitioned jobs require a database destination.
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
 export type DatabaseConfig = {
+  resources?: typeof defaults;
   source: typeof blankSource;
   target: typeof blankTarget | null;
   chunk: number;
@@ -81,10 +380,15 @@ async function api(path: string, data?: unknown) {
 }
 
 async function downloadSQLite(profile: string) {
-  const picker = (window as Window & {
-    showSaveFilePicker?: (options: { suggestedName: string }) =>
-      Promise<{ createWritable: () => Promise<WritableStream<Uint8Array>> }>;
-  }).showSaveFilePicker;
+  const picker = (
+    window as Window & {
+      showSaveFilePicker?: (options: {
+        suggestedName: string;
+      }) => Promise<{
+        createWritable: () => Promise<WritableStream<Uint8Array>>;
+      }>;
+    }
+  ).showSaveFilePicker;
   const handle = picker
     ? await picker({ suggestedName: "results.sqlite" })
     : null;
@@ -177,6 +481,9 @@ export function DatabaseWizard({
   const [step, move] = useState(0);
   const [source, S] = useState(blankSource);
   const [target, T] = useState(blankTarget);
+  const [resources, setResources] = useState(defaults);
+  const [engines, setEngines] = useState<Record<string, string>>({});
+  const editor = React.useRef<HTMLTextAreaElement>(null);
   const [chunk, C] = useState(500);
   const [key, K] = useState("");
   const [sql, Q] = useState(false);
@@ -188,7 +495,10 @@ export function DatabaseWizard({
   const [busy, B] = useState(false);
   const tables = useMetadata(source.profile);
   const dest = useMetadata(target.profile);
-  const cols = useMetadata<Record<string, string>>(source.profile, source.table);
+  const cols = useMetadata<Record<string, string>>(
+    source.profile,
+    source.table,
+  );
   const names = Object.keys(cols.values || {});
   async function act(fn: () => Promise<void>) {
     M("");
@@ -203,6 +513,9 @@ export function DatabaseWizard({
   }
   async function refresh() {
     const data = await api("profiles");
+    setEngines(
+      Object.fromEntries(data.profiles.map((p) => [p.name, p.engine])),
+    );
     setProfiles(data.profiles.map((p) => p.name));
     setFolder(data.folder);
   }
@@ -370,6 +683,7 @@ export function DatabaseWizard({
         ...blankSource,
         profile: source.profile,
         sql: source.sql,
+        partition: source.partition,
         limit: source.limit,
       }
     : { ...source, sql: "" };
@@ -439,6 +753,7 @@ export function DatabaseWizard({
         source: query,
         target: csv ? null : target,
         chunk,
+        resources,
         key,
         columns,
       },
@@ -465,7 +780,12 @@ export function DatabaseWizard({
                   <Button
                     key={x}
                     variant={sql === !!i ? "default" : "outline"}
-                    onClick={() => Q(!!i)}
+                    onClick={() => {
+                      if (sql !== !!i) {
+                        Q(!!i);
+                        S({ ...source, partition: null });
+                      }
+                    }}
                   >
                     {x}
                   </Button>
@@ -473,6 +793,7 @@ export function DatabaseWizard({
               </div>
               {sql ? (
                 <textarea
+                  ref={editor}
                   className={control + " font-mono"}
                   rows={6}
                   placeholder="SELECT …"
@@ -559,6 +880,34 @@ export function DatabaseWizard({
                   )}
                 </>
               )}
+              <PartitionPanel
+                source={source}
+                names={names}
+                engine={engines[source.profile]}
+                sql={sql}
+                change={(partition) => {
+                  S({ ...source, partition });
+                  if (partition) F(false);
+                }}
+                insert={() => {
+                  const box = editor.current;
+                  if (!box) return;
+                  const token = "{{partition_filter}}";
+                  if (source.sql.includes(token)) {
+                    box.focus();
+                    return;
+                  }
+                  const pos = box.selectionStart;
+                  S({
+                    ...source,
+                    sql:
+                      source.sql.slice(0, pos) +
+                      token +
+                      source.sql.slice(box.selectionEnd),
+                  });
+                  box.focus();
+                }}
+              />
               <label className="block">
                 Row limit
                 <input
@@ -592,6 +941,7 @@ export function DatabaseWizard({
               <div className="flex gap-2">
                 <Button
                   variant={csv ? "default" : "outline"}
+                  disabled={!!source.partition}
                   onClick={() => F(true)}
                 >
                   CSV download
@@ -640,6 +990,60 @@ export function DatabaseWizard({
                       change={(table) => T({ ...target, table })}
                     />
                   )}
+                  <details className="space-y-2">
+                    <summary className="cursor-pointer">
+                      Resource limits
+                    </summary>
+                    <div className={grid}>
+                      {(["buffer_mb", "reserve_mb", "cost_limit"] as const).map(
+                        (k) => (
+                          <label key={k}>
+                            {
+                              {
+                                buffer_mb: "Input buffer (MiB)",
+                                reserve_mb: "Free disk reserve (MiB)",
+                                cost_limit: "Pause after cost (USD)",
+                              }[k]
+                            }
+                            <input
+                              className={control}
+                              type="number"
+                              step={k === "cost_limit" ? "any" : 1}
+                              min={k === "reserve_mb" ? 0 : 0.01}
+                              placeholder="Unlimited"
+                              value={resources[k] ?? ""}
+                              onChange={(e) =>
+                                setResources({
+                                  ...resources,
+                                  [k]:
+                                    k === "cost_limit" && !e.target.value
+                                      ? null
+                                      : +e.target.value,
+                                })
+                              }
+                            />
+                          </label>
+                        ),
+                      )}
+                    </div>
+                    <label className="block">
+                      <input
+                        type="checkbox"
+                        checked={resources.prefetch}
+                        onChange={(e) =>
+                          setResources({
+                            ...resources,
+                            prefetch: e.target.checked,
+                          })
+                        }
+                      />{" "}
+                      Prefetch one partition when space allows
+                    </label>
+                    <p className="text-xs">
+                      Spending is checked after each processing batch. An
+                      in-flight batch can exceed the threshold.
+                    </p>
+                  </details>
                   <div className={grid}>
                     {Object.entries({
                       initial: "Initial upload rows",
@@ -749,6 +1153,7 @@ export function prepareJob(
       source: db.source,
       target: db.target,
       chunk: db.chunk,
+      resources: db.resources || defaults,
       fields,
     },
     types,
@@ -765,7 +1170,11 @@ export function JobReview({
   const [fields, set] = useState(initial.request.fields);
   const [types, change] = useState(initial.types);
   const [extra, field] = useState("");
-  const [checked, check] = useState<{whole: boolean; columns: Record<string,string>}>();
+  const [checked, check] = useState<{
+    plan: Plan;
+    whole: boolean;
+    columns: Record<string, string>;
+  }>();
   const [message, M] = useState("");
   const [busy, B] = useState(false);
   const request = { ...initial.request, fields };
@@ -851,9 +1260,26 @@ export function JobReview({
               {JSON.stringify(checked.columns, null, 2)}
             </pre>
             <p>
+              {checked.plan.strategy} ·{" "}
+              {checked.plan.estimated
+                ? checked.plan.estimated + " initial partitions"
+                : checked.plan.strategy === "single"
+                  ? "one source read"
+                  : "variable page count"}{" "}
+              {checked.plan.first}{" "}
+            </p>
+            <p>
+              Input buffer {request.resources.buffer_mb} MiB · Keep{" "}
+              {request.resources.reserve_mb} MiB free. Allow additional
+              temporary space for the current partition and pipeline output.{" "}
+              {request.resources.cost_limit
+                ? "Pause after $" + request.resources.cost_limit
+                : "No spending threshold."}
+            </p>
+            <p>
               {checked.whole
                 ? "Whole dataset execution. The pipeline may require enough RAM for the entire snapshot."
-                : "Batch execution. The source will be staged on disk."}{" "}
+                : "Batch execution. Each partition is staged on disk before processing."}{" "}
               This run may incur LLM costs.
             </p>
           </>
@@ -896,22 +1322,30 @@ export function Jobs({
     destination: string;
     table: string;
     sqlite: boolean;
+    events: { at: number; message: string }[];
     preview: Record<string, unknown>[];
   } | null>(null);
-  const [jobs, set] = useState<{
-    id: string;
-    name: string;
-    status: string;
-    error: string;
-    total: number;
-    ready: number;
-    seconds: number;
-    cost: number;
-    processed: number;
-    produced: number;
-    uploaded: number;
-    batch: number;
-  }[]>([]);
+  const [jobs, set] = useState<
+    {
+      id: string;
+      name: string;
+      status: string;
+      error: string;
+      current: string;
+      parts: number;
+      buffer: number;
+      fraction: number;
+      retries: number;
+      total: number;
+      ready: number;
+      seconds: number;
+      cost: number;
+      processed: number;
+      produced: number;
+      uploaded: number;
+      batch: number;
+    }[]
+  >([]);
   const [error, E] = useState("");
   useEffect(() => {
     let live = true;
@@ -947,14 +1381,31 @@ export function Jobs({
       return;
     try {
       E("");
-      await api("jobs/" + id + "/" + a, {});
+      let suffix = "";
+      if (
+        a === "resume" &&
+        jobs.find((j) => j.id === id)?.error?.includes("Cost threshold")
+      ) {
+        const amount = window.prompt("New total spending threshold in USD");
+        if (!amount) return;
+        suffix = "?cost_limit=" + encodeURIComponent(amount);
+      }
+      await api("jobs/" + id + "/" + a + suffix, {});
       set(await api("jobs"));
     } catch (e) {
       E(e.message);
     }
   }
   const active = jobs.filter((j) =>
-    ["queued", "running", "pausing", "stopping"].includes(j.status),
+    [
+      "queued",
+      "running",
+      "pausing",
+      "stopping",
+      "retrying",
+      "interrupted",
+      "waiting",
+    ].includes(j.status),
   ).length;
   return (
     <>
@@ -985,19 +1436,36 @@ export function Jobs({
                 <div className="text-xs text-muted-foreground">{j.id}</div>
                 <progress
                   className="w-full"
-                  max={j.total || 1}
-                  value={j.ready ? j.processed : undefined}
+                  max={1}
+                  value={
+                    j.ready
+                      ? j.total
+                        ? j.processed / j.total
+                        : j.status === "completed"
+                          ? 1
+                          : 0
+                      : j.fraction || undefined
+                  }
                 />
                 <p>
                   {j.ready
                     ? j.processed + " / " + j.total + " processed"
-                    : j.total + " rows staged"}{" "}
+                    : j.processed +
+                      " processed / " +
+                      j.total +
+                      " extracted"}{" "}
                   · {j.uploaded} uploaded · {j.produced - j.uploaded} buffered
                 </p>
+                {j.current && (
+                  <p className="text-xs text-muted-foreground">
+                    {j.current} · {j.parts} reads completed · {j.retries}{" "}
+                    retries · {(j.buffer / 1048576).toFixed(1)} MiB buffered
+                  </p>
+                )}
                 <p>
                   {speed.toFixed(1)} rows/s · {"$"}
                   {j.cost.toFixed(4)} · Upload batch {j.batch}
-                  {speed > 0 && j.processed < j.total
+                  {j.ready && speed > 0 && j.processed < j.total
                     ? " · ~" +
                       Math.ceil((j.total - j.processed) / speed / 60) +
                       " min remaining"
@@ -1022,6 +1490,14 @@ export function Jobs({
                 {detail?.id === j.id && (
                   <div>
                     {detail.source} → {detail.destination} / {detail.table}
+                    <ol className="text-xs max-h-32 overflow-auto">
+                      {detail.events?.map((e, i) => (
+                        <li key={i}>
+                          {new Date(e.at * 1000).toLocaleTimeString()}{" "}
+                          {e.message}
+                        </li>
+                      ))}
+                    </ol>
                     {detail.sqlite && (
                       <Button
                         variant="outline"
@@ -1043,11 +1519,19 @@ export function Jobs({
                 {j.error && (
                   <p className="break-words text-destructive">{j.error}</p>
                 )}
-                {["running", "queued", "paused", "failed"].includes(
-                  j.status,
-                ) && (
+                {[
+                  "running",
+                  "queued",
+                  "paused",
+                  "failed",
+                  "waiting",
+                  "retrying",
+                  "interrupted",
+                ].includes(j.status) && (
                   <div className="flex gap-2">
-                    {["paused", "failed"].includes(j.status) ? (
+                    {j.status === "waiting" ? (
+                      <span>Waiting for free disk space</span>
+                    ) : ["paused", "failed"].includes(j.status) ? (
                       <Button size="sm" onClick={() => action(j.id, "resume")}>
                         {j.status === "failed"
                           ? "Retry from checkpoint"

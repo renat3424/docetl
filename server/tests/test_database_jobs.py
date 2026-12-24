@@ -6,11 +6,339 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from server.app.database import Database, Target
+from server.app.database import Database, Profile, Source, Target
 from server.app.database_jobs import whole_pipeline, worker
 from server.app.routes.database import router, storage
 
 KEY = "ac" * 32
+
+
+def test_mssql_template_parameters(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    db = Database(tmp_path, Profile(name="mock", engine="mssql", database="demo"))
+    calls = []
+
+    def rows(con, sql, params):
+        calls.append((sql, params))
+        yield {"id": 12}
+
+    monkeypatch.setattr(db, "open", nullcontext)
+    monkeypatch.setattr(db, "rows", rows)
+    source = Source(
+        profile="mock",
+        sql="SELECT id FROM reviews AS r WHERE {{partition_filter}}",
+        partition={
+            "kind": "number",
+            "columns": ["r.id"],
+            "start": "10",
+            "end": "20",
+            "size": 8,
+        },
+    )
+    assert list(db.sample(source, 10)) == [{"id": 12}]
+    sql, params = calls[0]
+    assert "[r].[id] >= %(dw_lo)s" in sql and "[r].[id] < %(dw_hi)s" in sql
+    assert params == {"dw_lo": 10, "dw_hi": 18}
+
+
+def test_exhausted_minimum_preserves_progress(setup, monkeypatch):
+    _, store = setup
+    job = partitioned()
+    job["source"]["partition"]["minimum"] = 3
+    job["resources"] = {"prefetch": False}
+    original = Database.read
+
+    def exhaust(self, *args, window=None, **kwargs):
+        if window.lo >= 4:
+            raise RuntimeError("Code: 241 MEMORY_LIMIT_EXCEEDED")
+        yield from original(self, *args, window=window, **kwargs)
+
+    monkeypatch.setattr(Database, "read", exhaust)
+    run = store.start(job)
+    worker(store, run, transform)
+    state = store.state(run)
+    assert state["status"] == "paused" and state["uploaded"] == 3
+    assert "cannot shrink further" in state["error"]
+
+
+def test_audit_and_cost_pause(setup):
+    client, store = setup
+    job = partitioned()
+    p = job["source"]["partition"]
+    p["groups"] = ["order"]
+    result = client.post(
+        "/database/audit",
+        json={"profile": "source", "table": "reviews", "partition": p},
+    )
+    assert "vary within" in result.json()["message"]
+    job["resources"] = {"cost_limit": 0.05}
+    run = store.start(job)
+    worker(store, run, transform)
+    info = store.state(run)
+    assert info["status"] == "paused" and info["uploaded"] == 2
+    assert "threshold" in info["error"]
+
+
+def test_buffer_and_retry(setup, monkeypatch):
+    _, store = setup
+    job = partitioned()
+    job["resources"] = {"reserve_mb": 10**10}
+    run = store.start(job)
+    worker(store, run, transform)
+    assert store.state(run)["status"] == "waiting"
+    job["resources"] = {}
+    store.update(run, status="queued", config=store.pack(job))
+    calls = 0
+
+    def flaky(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TimeoutError("timeout")
+        return transform(*args)
+
+    worker(store, run, flaky)
+    assert store.state(run)["uploaded"] == 7, store.state(run)["error"]
+    assert store.details(run)[0]["retries"] == 1
+
+
+def test_duplicate_key_and_nulls(setup):
+    _, store = setup
+    with store.database("source").open(True) as con:
+        con.execute("INSERT INTO reviews(id) VALUES (3),(NULL)")
+    job = partitioned("keyset")
+    run = store.start(job)
+    worker(store, run, transform)
+    assert "unique integer" in store.state(run)["error"]
+    assert store.state(run)["uploaded"] == 0
+
+
+def test_multiple_million_rows(setup):
+    import os
+
+    if not os.getenv("DOCWRANGLER_STRESS_TEST"):
+        pytest.skip("Set DOCWRANGLER_STRESS_TEST to run the large SQLite fixture")
+    _, store = setup
+    with store.database("source").open(True) as con:
+        con.execute("DELETE FROM reviews")
+        con.execute("CREATE UNIQUE INDEX review_id ON reviews(id)")
+        con.execute("""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000000)
+            INSERT INTO reviews(id) SELECT i FROM n""")
+    job = partitioned("keyset")
+    job["source"]["columns"] = ["id"]
+    job["source"]["partition"].update(size=50000, end="2000001")
+    job.update(chunk=10000, resources={"buffer_mb": 8})
+    job["target"].update(initial=500, maximum=10000)
+    run = store.start(job)
+
+    def bounded(config, path, data):
+        assert (store.path / (run + ".db")).stat().st_size < 8 * 1024**2
+        return transform(config, path, data)
+
+    worker(store, run, bounded)
+    state = store.state(run)
+    assert state["uploaded"] == 2000000, state["error"]
+    with store.database("destination").open() as con:
+        assert con.execute("SELECT COUNT(*),SUM(id) FROM labels").fetchone() == (
+            2000000,
+            2000001000000,
+        )
+
+
+def partitioned(kind="number"):
+    job = spec()
+    job["source"]["partition"] = {
+        "kind": kind,
+        "columns": ["id"],
+        "start": "1",
+        "end": "8",
+        "size": 3,
+    }
+    return job
+
+
+@pytest.mark.parametrize("kind", ["number", "keyset", "date"])
+def test_windows(setup, kind):
+    _client, store = setup
+    job = partitioned(kind)
+    if kind == "date":
+        job["source"]["partition"].update(
+            columns=["day"], start="2026-01-01", end="2026-01-08", size=1440
+        )
+    else:
+        with store.database("source").open(True) as con:
+            con.execute("DELETE FROM reviews WHERE id=4")
+    run = store.start(job)
+    worker(store, run, transform)
+    info = store.state(run)
+    assert info["status"] == "completed", info["error"]
+    with store.database("destination").open() as con:
+        assert sorted(i for (i,) in con.execute("SELECT id FROM labels")) == [
+            i for i in range(1, 8) if kind == "date" or i != 4
+        ]
+    assert store.details(run)[0]["parts"] >= 2
+
+
+def test_template_sample(setup):
+    client, _ = setup
+    source = partitioned()["source"]
+    source.update(
+        sql="SELECT id FROM reviews WHERE {{partition_filter}} AND id<>6 ORDER BY id"
+    )
+    source["partition"]["preview"] = 1
+    data = {"mode": "preview", "namespace": "test", "source": source}
+    result = client.post("/database/load", json=data)
+    assert result.json() == [{"id": 4}, {"id": 5}], result.text
+    for sql in (
+        "SELECT * FROM reviews",
+        "SELECT '{{partition_filter}}'",
+        "SELECT * FROM reviews WHERE {{partition_filter}} OR 1=1",
+        "SELECT * FROM reviews WHERE 1=1 -- {{partition_filter}}",
+    ):
+        source["sql"] = sql
+        assert client.post("/database/load", json=data).status_code == 400
+
+
+def test_split_partial_and_resume(setup, monkeypatch):
+    _, store = setup
+    job = partitioned()
+    job["resources"] = {"prefetch": False}
+    run = store.start(job)
+    original = Database.read
+    windows = []
+
+    def split(self, *args, window=None, **kwargs):
+        windows.append(window.lo)
+        if window.width > 1:
+            yield {"id": 999}
+            raise RuntimeError("Code: 241 MEMORY_LIMIT_EXCEEDED")
+        yield from original(self, *args, window=window, **kwargs)
+
+    monkeypatch.setattr(Database, "read", split)
+
+    def pause(*args):
+        store.update(run, status="pausing")
+        return transform(*args)
+
+    worker(store, run, pause)
+    assert store.state(run)["status"] == "paused"
+    assert windows == [1, 1]
+    store.update(run, status="queued")
+    worker(store, run, transform)
+    assert windows == [1, *range(1, 8)]
+    assert store.state(run)["uploaded"] == 7
+    assert store.details(run)[0]["retries"] == 1
+
+
+def test_global_once(setup):
+    _, store = setup
+    job = partitioned()
+    job["pipeline"]["operations"] = [{"type": "reduce"}]
+    run = store.start(job)
+    counts = []
+
+    def all_rows(config, path, data):
+        rows = list(data)
+        counts.append(len(rows))
+        return transform(config, path, rows)
+
+    worker(store, run, all_rows)
+    assert counts == [7]
+
+
+def test_simulate_restart(setup):
+    from cryptography.fernet import Fernet
+
+    from server.app.database_jobs import Store
+    from server.app.routes.database import processes, refresh, server_secret
+
+    _, store = setup
+    job = partitioned()
+    job["pipeline"] = {
+        "default_model": "gpt-4o-mini",
+        "datasets": {
+            "input": {"type": "file", "source": "local", "path": "preview.json"}
+        },
+        "operations": [{"type": "map", "name": "noop", "drop_keys": ["order"]}],
+        "pipeline": {
+            "steps": [
+                {"name": "data_processing", "input": "input", "operations": ["noop"]}
+            ],
+            "output": {"type": "file", "path": "output.json"},
+        },
+    }
+    job["fields"] = {"id": "integer"}
+    run = store.start(job)
+    store.arm(run, job, server_secret(store.path.parent))
+    store.update(run, status="running")
+    refresh(Store(store.path, Fernet.generate_key()))
+    proc = processes[run]
+    proc.join(120)
+    assert store.state(run)["status"] == "completed", store.state(run)["error"]
+    assert store.state(run)["uploaded"] == 7
+    assert store.query("SELECT ticket FROM runtime")[0]["ticket"] is None
+    refresh(store)
+
+
+def test_hash_and_binding(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    db = Database(
+        tmp_path, Profile(name="mock", engine="clickhouse", database="default")
+    )
+    captured = []
+
+    def rows(con, sql, params=None):
+        captured.append((sql, params))
+        yield {"id": 1}
+
+    monkeypatch.setattr(db, "open", nullcontext)
+    monkeypatch.setattr(db, "rows", rows)
+    source = Source(
+        profile="mock",
+        sql="SELECT id FROM t WHERE {{partition_filter}} GROUP BY id",
+        partition={
+            "kind": "hash",
+            "columns": ["id", "threadId"],
+            "size": 8,
+            "preview": 4,
+        },
+    )
+    list(db.sample(source, 10))
+    assert "cityHash64(" in captured[0][0] and "% 8 = 4" in captured[0][0]
+    source.partition = Source(**partitioned()["source"]).partition
+    list(db.sample(source, 10))
+    assert captured[1][1] == {"dw_lo": 1, "dw_hi": 4}
+
+
+def test_clickhouse_custom_sql_limits(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    db = Database(
+        tmp_path, Profile(name="local", engine="clickhouse", database="default")
+    )
+    queries = []
+
+    def rows(con, sql):
+        queries.append(sql)
+        yield from ({"x": n} for n in range(12))
+
+    monkeypatch.setattr(db, "open", nullcontext)
+    monkeypatch.setattr(db, "rows", rows)
+    sql = "SELECT id, groupArray(text) FROM t GROUP BY id ORDER BY id"
+    source = Source(profile="local", sql=sql + ";")
+    assert len(list(db.read(source, 10))) == 10
+    assert queries[-1] == sql + "\nLIMIT 10"
+    assert len(list(db.read(source))) == 12
+    assert queries[-1] == sql
+    source.limit = 3
+    source.sql = sql + " LIMIT 2"
+    list(db.read(source, 10))
+    assert queries[-1] == f"SELECT * FROM (\n{source.sql}\n)\nLIMIT 3"
+    source.sql = sql + " SETTINGS max_threads=2"
+    assert len(list(db.read(source, 10))) == 3
+    assert queries[-1] == source.sql
 
 
 @pytest.fixture
@@ -36,7 +364,7 @@ def setup(tmp_path, monkeypatch):
 
 
 def test_sqlite_transfer(setup):
-    client, store = setup
+    client, _store = setup
     download = client.get("/database/sqlite?profile=source")
     assert download.content.startswith(b"SQLite format 3")
     files = {"file": ("snapshot.sqlite", download.content)}
@@ -48,16 +376,16 @@ def test_sqlite_transfer(setup):
 
 
 def spec():
-    return dict(
-        name="classify",
-        source=dict(profile="source", table="reviews", columns=["id", "order"]),
-        target=Target(
+    return {
+        "name": "classify",
+        "source": {"profile": "source", "table": "reviews", "columns": ["id", "order"]},
+        "target": Target(
             profile="destination", table="labels", initial=2, maximum=4
         ).model_dump(),
-        fields={"id": "integer", "label": "string"},
-        chunk=2,
-        pipeline={"operations": [{"type": "map"}]},
-    )
+        "fields": {"id": "integer", "label": "string"},
+        "chunk": 2,
+        "pipeline": {"operations": [{"type": "map"}]},
+    }
 
 
 def transform(config, path, data):
@@ -67,7 +395,7 @@ def transform(config, path, data):
 
 
 def test_preview_and_csv(setup):
-    client, store = setup
+    client, _store = setup
     data = {
         "source": dict(
             spec()["source"], date="day", start="2026-01-02", end="2026-01-03"
@@ -98,7 +426,7 @@ def test_preview_and_csv(setup):
 
 
 def test_recovery_after_remote_commit(setup, monkeypatch):
-    client, store = setup
+    _client, store = setup
     run = store.start(spec())
     insert = Database.upload
 
@@ -131,7 +459,7 @@ def test_recovery_after_remote_commit(setup, monkeypatch):
 
 
 def test_pause_and_global(setup):
-    client, store = setup
+    _client, store = setup
     job = spec()
     job["pipeline"]["operations"] = [{"type": "reduce"}]
     assert whole_pipeline(job["pipeline"])
@@ -152,7 +480,7 @@ def test_pause_and_global(setup):
 
 def test_real_pipeline(setup):
     pytest.importorskip("litellm")
-    client, store = setup
+    client, _store = setup
     payload = spec()
     pipeline = payload.pop("pipeline")
     pipeline.update(

@@ -11,6 +11,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from .partitions import MARK, TOKEN, Partition, check_template, memory_error, predicate
+
 
 class Profile(BaseModel):
     name: str = Field(min_length=1, max_length=100)
@@ -24,6 +26,7 @@ class Profile(BaseModel):
 
 
 class Source(BaseModel):
+    partition: Partition | None = None
     profile: str
     table: str = ""
     columns: list[str] = []
@@ -35,6 +38,16 @@ class Source(BaseModel):
 
     @model_validator(mode="after")
     def check_range(self):
+        if (
+            self.partition
+            and self.partition.kind == "keyset"
+            and (self.sql or self.partition.columns[0] not in self.columns)
+        ):
+            raise ValueError(
+                "Keyset requires a selected unique integer column in visual mode"
+            )
+        if self.partition and not self.sql and not self.table:
+            raise ValueError("Select a table or enter SQL")
         if self.start and self.end and self.end < self.start:
             raise ValueError("End date precedes start date")
         if (self.start or self.end) and not self.date:
@@ -68,7 +81,7 @@ def encode(value):
     return json.dumps(value, default=convert, ensure_ascii=False, allow_nan=False)
 
 
-def checked_sql(sql, engine):
+def checked_sql(sql, engine, limit=None):
     import sqlglot
     from sqlglot import exp
 
@@ -78,17 +91,44 @@ def checked_sql(sql, engine):
         raise ValueError("Enter one read-only SELECT")
     if expressions[0].find(exp.Into, exp.DML, exp.DDL, exp.Command):
         raise ValueError("Only read-only queries are supported")
-    return sql.strip().removesuffix(";")
+    sql = sql.strip().removesuffix(";")
+    query = expressions[0]
+    # SETTINGS and FORMAT must stay at the end of the outer query.
+    if (
+        engine == "clickhouse"
+        and limit is not None
+        and not query.args.get("settings")
+        and not query.args.get("format")
+    ):
+        if (
+            query.args.get("limit")
+            or query.args.get("offset")
+            or not isinstance(query, exp.Select)
+        ):
+            sql = f"SELECT * FROM (\n{sql}\n)"
+        sql += f"\nLIMIT {int(limit)}"
+    return sql
 
 
 TYPES = {
-    "sqlite": dict(string="TEXT", integer="INTEGER", number="REAL", boolean="INTEGER"),
-    "mssql": dict(
-        string="NVARCHAR(MAX)", integer="BIGINT", number="FLOAT", boolean="BIT"
-    ),
-    "clickhouse": dict(
-        string="String", integer="Int64", number="Float64", boolean="UInt8"
-    ),
+    "sqlite": {
+        "string": "TEXT",
+        "integer": "INTEGER",
+        "number": "REAL",
+        "boolean": "INTEGER",
+    },
+    "mssql": {
+        "string": "NVARCHAR(MAX)",
+        "integer": "BIGINT",
+        "number": "FLOAT",
+        "boolean": "BIT",
+    },
+    "clickhouse": {
+        "string": "String",
+        "integer": "Int64",
+        "number": "Float64",
+        "boolean": "UInt8",
+    },
 }
 
 
@@ -172,15 +212,18 @@ class Database:
             if write and not self.ch:
                 con.commit()
 
-    def rows(self, con, sql):
+    def rows(self, con, sql, params=None):
         if self.ch:
-            with con.query_rows_stream(sql) as stream:
+            with con.query_rows_stream(sql, parameters=params) as stream:
                 names = stream.source.column_names
                 for block in stream:
                     yield self.record(names, block)
         else:
             with closing(con.cursor()) as cursor:
-                cursor.execute(sql)
+                if params:
+                    cursor.execute(sql, params)
+                else:
+                    cursor.execute(sql)
                 names = [col[0] for col in cursor.description]
                 while batch := cursor.fetchmany(256):
                     for row in batch:
@@ -222,11 +265,28 @@ class Database:
             for r in con.execute("PRAGMA table_info(" + self.table(table) + ")")
         }
 
-    def read(self, source, cap=None):
+    def read(self, source, cap=None, *, window=None):
+        p = source.partition
+        if p and window is None:
+            raise ValueError("A partitioned read requires explicit bounds")
+        params = {}
+        if p:
+            clause, params = predicate(self, p, window, bool(source.sql))
+            if p.kind == "keyset":
+                cap = min(cap or window.width + 1, window.width + 1)
         limit = min(filter(None, (source.limit, cap)), default=None)
         with self.open() as con:
             if source.sql:
-                sql = checked_sql(source.sql, self.engine)
+                if p:
+                    check_template(source.sql, self.engine)
+                    sql = checked_sql(
+                        source.sql.replace(TOKEN, MARK), self.engine, limit
+                    )
+                    if self.ch and params:
+                        sql = sql.replace("%", "%%")
+                    sql = sql.replace(MARK, clause)
+                else:
+                    sql = checked_sql(source.sql, self.engine, limit)
             else:
                 columns = self.columns(con, source.table)
                 if not source.columns or not set(source.columns) <= columns.keys():
@@ -239,26 +299,64 @@ class Database:
                     + " FROM "
                     + self.table(source.table)
                 )
+                terms = []
                 if source.date:
                     if source.date not in columns:
                         raise ValueError("Invalid date column")
                     date = self.quote(source.date)
-                    terms = []
                     if source.start:
                         terms.append(f"{date} >= '{source.start.isoformat()}'")
                     if source.end:
                         terms.append(
                             f"{date} < '{(source.end + dt.timedelta(days=1)).isoformat()}'"
                         )
-                    if terms:
-                        sql += " WHERE " + " AND ".join(terms)
+                if p:
+                    if not set(p.columns) <= columns.keys():
+                        raise ValueError("Invalid partition column")
+                    terms.append(clause)
+                if terms:
+                    sql += " WHERE " + " AND ".join(terms)
+                if p and p.kind == "keyset":
+                    sql += " ORDER BY " + self.quote(p.columns[0])
                 if limit and not self.ms:
                     sql += f" LIMIT {limit}"
-            with closing(self.rows(con, sql)) as rows:
+            with closing(
+                self.rows(con, sql, params) if params else self.rows(con, sql)
+            ) as rows:
+                previous = None
                 for i, row in enumerate(rows, 1):
+                    if p and p.kind == "keyset":
+                        value = row[p.columns[0]]
+                        if type(value) is not int or (
+                            previous is not None and value <= previous
+                        ):
+                            raise ValueError("Keyset requires a unique integer key")
+                        if i > window.width:
+                            break
+                        previous = value
                     yield row
                     if limit and i >= limit:
                         break
+
+    def sample(self, source, cap):
+        p = source.partition
+        if not p:
+            yield from self.read(source, cap)
+            return
+        w = p.first(True)
+        while True:
+            emitted = False
+            try:
+                with closing(self.read(source, cap, window=w)) as rows:
+                    for row in rows:
+                        emitted = True
+                        yield row
+                return
+            except Exception as exc:
+                smaller = w.shrink(p)
+                if emitted or not smaller or not memory_error(exc):
+                    raise
+                w = smaller
 
     def types(self, schema):
         cols = {

@@ -39,6 +39,18 @@ except ModuleNotFoundError as exc:
     print("Database jobs disabled. Install server/database-requirements.txt")
 else:
     app.include_router(database.router)
+    import threading
+
+    shutdown_jobs = threading.Event()
+
+    @app.on_event("startup")
+    def start_database_supervisor():
+        shutdown_jobs.clear()
+        threading.Thread(target=database.supervise, args=(shutdown_jobs,), daemon=True).start()
+
+    @app.on_event("shutdown")
+    def stop_database_supervisor():
+        shutdown_jobs.set()
 
 @app.get("/")
 async def root():
