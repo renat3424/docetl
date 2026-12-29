@@ -13,6 +13,93 @@ from server.app.routes.database import router, storage
 KEY = "ac" * 32
 
 
+def test_nullable_clickhouse_blank_bounds(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    db = Database(tmp_path, Profile(name="mock", engine="clickhouse", database="demo"))
+    monkeypatch.setattr(db, "open", nullcontext)
+    monkeypatch.setattr(db, "columns", lambda *_: {"rbsId": "Nullable(Int64)"})
+    max_id = 2**63 - 1
+    calls = []
+
+    def rows(con, sql, params=None):
+        calls.append((sql, params))
+        if "MIN(" in sql:
+            yield {"dw_first": -10, "dw_last": max_id}
+        else:
+            yield {"rbsId": -10}
+            yield {"rbsId": max_id}
+
+    monkeypatch.setattr(db, "rows", rows)
+    source = Source(
+        profile="mock",
+        table="messages",
+        columns=["rbsId"],
+        partition={
+            "kind": "keyset",
+            "columns": ["rbsId"],
+            "start": "",
+            "end": "",
+            "size": 500,
+            "minimum": 1,
+            "preview": 0,
+            "groups": [],
+        },
+    )
+    assert len(list(db.sample(source, 10))) == 2
+    assert (
+        len(calls) == 1 and "IS NOT NULL" in calls[0][0] and "LIMIT 10" in calls[0][0]
+    )
+    frozen = db.resolve_bounds(source)
+    assert frozen.partition.bounds() == (-10, 2**63)
+    assert len(list(db.read(frozen, window=frozen.partition.first()))) == 2
+    assert calls[-1][1] == {"dw_lo": -10, "dw_hi": max_id}
+
+
+@pytest.mark.parametrize("sql", [False, True])
+def test_automatic_id_job(setup, sql):
+    client, store = setup
+    with store.database("source").open(True) as con:
+        con.execute("INSERT INTO reviews(id,day) VALUES(NULL,'2026-01-03')")
+    job = partitioned("keyset")
+    source = job["source"]
+    source["partition"].update(start="", end="", size=2)
+    if sql:
+        source["sql"] = "SELECT id AS row_id FROM reviews WHERE day >= '2026-01-02'"
+        source["partition"]["columns"] = ["row_id"]
+    else:
+        source.update(date="day", start="2026-01-02")
+    data = {"source": source, "namespace": "test", "mode": "preview"}
+    result = client.post("/database/load", json=data)
+    key = source["partition"]["columns"][0]
+    assert [r[key] for r in result.json()] == [2, 3], result.text
+    run = store.start(job)
+    assert store.unpack(store.state(run)["config"])["source"]["partition"]["end"] == "8"
+    with store.database("source").open(True) as con:
+        con.execute("INSERT INTO reviews(id,day) VALUES(8,'2026-01-08')")
+
+    def mark(config, path, data):
+        return transform(
+            config, path, (json.dumps({"id": json.loads(r)[key]}) for r in data)
+        )
+
+    worker(store, run, mark)
+    assert store.state(run)["uploaded"] == 6, store.state(run)["error"]
+
+
+def test_optional_id_bounds(setup):
+    _, store = setup
+    source = partitioned("keyset")["source"]
+    db = store.database("source")
+    for start, end, expected in [("", "5", (1, 5)), ("3", "", (3, 8))]:
+        source["partition"].update(start=start, end=end)
+        assert db.resolve_bounds(Source(**source)).partition.bounds() == expected
+    with store.database("source").open(True) as con:
+        con.execute("UPDATE reviews SET id=NULL")
+    with pytest.raises(ValueError, match="non-null"):
+        db.resolve_bounds(Source(**source))
+
+
 def test_mssql_template_parameters(tmp_path, monkeypatch):
     from contextlib import nullcontext
 

@@ -80,6 +80,9 @@ function PartitionPanel({
   engine: string;
 }) {
   const p = source.partition;
+  const [advanced, setAdvanced] = useState(
+    Boolean(p && (p.kind !== "keyset" || p.start || p.end)),
+  );
   const [table, setTable] = useState("");
   const [report, setReport] = useState("");
   const [checking, setChecking] = useState(false);
@@ -92,6 +95,47 @@ function PartitionPanel({
   const hash = p?.kind === "hash",
     date = p?.kind === "date",
     keyset = p?.kind === "keyset";
+  function chooseID(id: string) {
+    change(
+      id
+        ? {
+            kind: "keyset",
+            columns: [id],
+            size: keyset ? p.size : 5000,
+            minimum: keyset ? p.minimum : 1,
+            start: keyset ? p.start : "",
+            end: keyset ? p.end : "",
+            groups: [],
+            preview: 0,
+          }
+        : null,
+    );
+  }
+  const idControl = sql ? (
+    <label className="block">
+      Unique integer ID in query results (optional)
+      <input
+        className={control}
+        placeholder="Column name or alias, e.g. threadId"
+        value={keyset ? p.columns[0] || "" : ""}
+        onChange={(e) => chooseID(e.target.value.trim())}
+      />
+    </label>
+  ) : (
+    <label className="block">
+      Unique integer ID (optional)
+      <select
+        className={control}
+        value={keyset ? p.columns[0] || "" : ""}
+        onChange={(e) => chooseID(e.target.value)}
+      >
+        <option value="">None · use a single query</option>
+        {names.map((name) => (
+          <option key={name}>{name}</option>
+        ))}
+      </select>
+    </label>
+  );
   const units = date ? "minutes" : keyset ? "rows" : "IDs";
   async function audit() {
     setChecking(true);
@@ -110,228 +154,277 @@ function PartitionPanel({
   }
   return (
     <section className="space-y-3 rounded-lg border p-3">
-      <label className="block font-medium">
-        Source extraction
-        <select
-          className={control}
-          value={p?.kind || ""}
-          onChange={(e) => {
-            const kind = e.target.value as Partition["kind"];
-            change(
-              kind
-                ? {
-                    kind,
-                    columns:
-                      kind === "date" && source.date ? [source.date] : [],
-                    start: "",
-                    end: "",
-                    size: {
-                      date: 1440,
-                      number: 100000,
-                      hash: 100,
-                      keyset: 5000,
-                    }[kind],
-                    minimum: 1,
-                    preview: 0,
-                    groups: [],
-                  }
-                : null,
-            );
+      <div className="flex items-center justify-between gap-2">
+        <strong>
+          {advanced ? "Advanced extraction" : "Automatic extraction"}
+        </strong>
+        <button
+          type="button"
+          className="text-xs underline"
+          onClick={() => {
+            if (advanced && p && (!keyset || p.start || p.end)) {
+              if (
+                !window.confirm(
+                  "Switch to automatic extraction and clear the custom range?",
+                )
+              )
+                return;
+              change(keyset ? { ...p, start: "", end: "" } : null);
+            }
+            setAdvanced(!advanced);
           }}
         >
-          <option value="">Single query</option>
-          <option value="date">Date ranges</option>
-          <option value="number">Integer ranges</option>
-          {!sql && (
-            <option value="keyset">Keyset pages · unique integer ID</option>
-          )}
-          {engine === "clickhouse" && (
-            <option value="hash">ClickHouse hash buckets</option>
-          )}
-        </select>
-      </label>
-      {p && (
+          {advanced ? "Use automatic" : "Advanced settings"}
+        </button>
+      </div>
+      {!advanced ? (
         <>
-          {sql ? (
-            <>
-              <label className="block">
-                {hash
-                  ? "Hash columns, separated by commas"
-                  : "Partition column"}
-                <input
-                  className={control}
-                  placeholder={
-                    date ? "threadStartTime" : hash ? "rbsId, threadId" : "id"
-                  }
-                  value={p.columns.join(",")}
-                  onChange={(e) =>
-                    edit({
-                      columns: e.target.value
-                        .split(",")
-                        .map((x) => x.trimStart()),
-                    })
-                  }
-                />
-              </label>
-              <Button
-                size="sm"
-                variant="outline"
-                type="button"
-                onClick={insert}
-              >
-                Insert partition filter
-              </Button>
-              <p className="text-xs text-muted-foreground">
-                Place the cursor in the source WHERE clause before aggregation.
-                Join the filter with AND. Check that grouping, sorting and
-                limits make sense separately for each partition.
-              </p>
-            </>
-          ) : hash ? (
-            <div className="max-h-32 overflow-auto">
-              Hash columns
-              {names.map((k) => (
-                <label className="block" key={k}>
-                  <input
-                    type="checkbox"
-                    checked={p.columns.includes(k)}
-                    onChange={(e) =>
-                      edit({
-                        columns: e.target.checked
-                          ? [...p.columns, k]
-                          : p.columns.filter((x) => x !== k),
-                      })
-                    }
-                  />{" "}
-                  {k}
-                </label>
-              ))}
-            </div>
-          ) : (
-            <Select
-              label={
-                keyset
-                  ? "Unique integer ID (include in selected columns)"
-                  : "Partition column"
-              }
-              options={names}
-              value={p.columns[0] || ""}
-              change={(k) => edit({ columns: [k] })}
-            />
-          )}
-          {hash ? (
-            <p className="text-xs">
-              Buckets keep identical keys together. Each query may scan the
-              entire table.
+          {idControl}
+          <p className="text-xs text-muted-foreground">
+            {keyset
+              ? "DocWrangler detects the ID range, skips null IDs and reads up to " +
+                p.size.toLocaleString() +
+                " rows per page. The ID must be unique for every result row."
+              : "Use one query for small datasets. For larger jobs choose a unique ID to read in pages."}
+          </p>
+          {sql && (
+            <p className="text-xs text-muted-foreground">
+              For expensive GROUP BY queries, use Advanced settings to filter
+              before aggregation.
             </p>
-          ) : (
+          )}
+        </>
+      ) : (
+        <>
+          <label className="block font-medium">
+            Source extraction
+            <select
+              className={control}
+              value={p?.kind || ""}
+              onChange={(e) => {
+                const kind = e.target.value as Partition["kind"];
+                change(
+                  kind
+                    ? {
+                        kind,
+                        columns:
+                          kind === "date" && source.date ? [source.date] : [],
+                        start: "",
+                        end: "",
+                        size: {
+                          date: 1440,
+                          number: 100000,
+                          hash: 100,
+                          keyset: 5000,
+                        }[kind],
+                        minimum: 1,
+                        preview: 0,
+                        groups: [],
+                      }
+                    : null,
+                );
+              }}
+            >
+              <option value="">Single query</option>
+              <option value="date">Date ranges</option>
+              <option value="number">Integer ranges</option>
+              <option value="keyset">Pages by unique integer ID</option>
+              {engine === "clickhouse" && (
+                <option value="hash">ClickHouse hash buckets</option>
+              )}
+            </select>
+          </label>
+          {p && (
             <>
-              <div className={grid}>
-                {(["start", "end"] as const).map((k) => (
-                  <label key={k}>
-                    {k === "start" ? "Start (inclusive)" : "End (exclusive)"}
+              {keyset ? (
+                idControl
+              ) : sql ? (
+                <>
+                  <label className="block">
+                    {hash
+                      ? "Hash columns, separated by commas"
+                      : "Partition column"}
                     <input
-                      type={date ? "datetime-local" : "text"}
                       className={control}
-                      value={p[k]}
-                      onChange={(e) => edit({ [k]: e.target.value })}
+                      placeholder={
+                        date
+                          ? "threadStartTime"
+                          : hash
+                            ? "rbsId, threadId"
+                            : "id"
+                      }
+                      value={p.columns.join(",")}
+                      onChange={(e) =>
+                        edit({
+                          columns: e.target.value
+                            .split(",")
+                            .map((x) => x.trimStart()),
+                        })
+                      }
                     />
                   </label>
-                ))}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    type="button"
+                    onClick={insert}
+                  >
+                    Insert partition filter
+                  </Button>
+                  <p className="text-xs text-muted-foreground">
+                    Place the cursor in the source WHERE clause before
+                    aggregation. Join the filter with AND. Check that grouping,
+                    sorting and limits make sense separately for each partition.
+                  </p>
+                </>
+              ) : hash ? (
+                <div className="max-h-32 overflow-auto">
+                  Hash columns
+                  {names.map((k) => (
+                    <label className="block" key={k}>
+                      <input
+                        type="checkbox"
+                        checked={p.columns.includes(k)}
+                        onChange={(e) =>
+                          edit({
+                            columns: e.target.checked
+                              ? [...p.columns, k]
+                              : p.columns.filter((x) => x !== k),
+                          })
+                        }
+                      />{" "}
+                      {k}
+                    </label>
+                  ))}
+                </div>
+              ) : (
+                <Select
+                  label="Partition column"
+                  options={names}
+                  value={p.columns[0] || ""}
+                  change={(k) => edit({ columns: [k] })}
+                />
+              )}
+              {hash ? (
+                <p className="text-xs">
+                  Buckets keep identical keys together. Each query may scan the
+                  entire table.
+                </p>
+              ) : (
+                <>
+                  <div className={grid}>
+                    {(["start", "end"] as const).map((k) => (
+                      <label key={k}>
+                        {k === "start"
+                          ? "Start (inclusive)"
+                          : "End (exclusive)"}
+                        <input
+                          placeholder={keyset ? "Automatic" : undefined}
+                          type={date ? "datetime-local" : "text"}
+                          className={control}
+                          value={p[k]}
+                          onChange={(e) => edit({ [k]: e.target.value })}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {date ? "Use database local time. " : ""}Use a fixed range
+                    of completed data. Null keys are excluded.{" "}
+                    {keyset
+                      ? "Leave either bound blank to detect it automatically."
+                      : "Use a key shared by every row of each group."}
+                  </p>
+                </>
+              )}
+              <div className={grid}>
+                <label>
+                  {hash ? "Buckets" : "Initial " + units}
+                  <input
+                    className={control}
+                    type="number"
+                    min={1}
+                    value={p.size}
+                    onChange={(e) => edit({ size: +e.target.value })}
+                  />
+                </label>
+                {!hash && (
+                  <label>
+                    Minimum {units}
+                    <input
+                      className={control}
+                      type="number"
+                      min={1}
+                      value={p.minimum}
+                      onChange={(e) => edit({ minimum: +e.target.value })}
+                    />
+                  </label>
+                )}
+                {!keyset && (
+                  <label>
+                    Preview partition (from 1)
+                    <input
+                      className={control}
+                      type="number"
+                      min={1}
+                      value={p.preview + 1}
+                      onChange={(e) => edit({ preview: +e.target.value - 1 })}
+                    />
+                  </label>
+                )}
               </div>
-              <p className="text-xs text-muted-foreground">
-                {date ? "Use database local time. " : ""}Use a fixed range of
-                completed data. Null keys are excluded.{" "}
-                {keyset
-                  ? "Select a stable unique ID."
-                  : "Use a key shared by every row of each group."}
+              <details className="space-y-2">
+                <summary className="cursor-pointer">Check source keys</summary>
+                <p className="text-xs">
+                  Optional check across the underlying table. It can scan the
+                  entire table and ignores query filters. A view can be used to
+                  narrow the check.
+                </p>
+                {sql && (
+                  <label>
+                    Underlying table in this database
+                    <input
+                      className={control}
+                      value={table}
+                      onChange={(e) => setTable(e.target.value)}
+                    />
+                  </label>
+                )}
+                {!keyset && (
+                  <label>
+                    Optional group columns
+                    <input
+                      placeholder="rbsId, threadId"
+                      className={control}
+                      value={p.groups.join(",")}
+                      onChange={(e) =>
+                        edit({
+                          groups: e.target.value
+                            ? e.target.value
+                                .split(",")
+                                .map((s) => s.trimStart())
+                            : [],
+                        })
+                      }
+                    />
+                  </label>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={checking}
+                  onClick={audit}
+                >
+                  {checking ? "Checking…" : "Check keys"}
+                </Button>
+                {report && <p role="status">{report}</p>}
+              </details>
+              <p className="text-xs">
+                Preview and Sample read one partition. Run with All starts at
+                the beginning. Partitioned jobs require a database destination.
               </p>
             </>
           )}
-          <div className={grid}>
-            <label>
-              {hash ? "Buckets" : "Initial " + units}
-              <input
-                className={control}
-                type="number"
-                min={1}
-                value={p.size}
-                onChange={(e) => edit({ size: +e.target.value })}
-              />
-            </label>
-            {!hash && (
-              <label>
-                Minimum {units}
-                <input
-                  className={control}
-                  type="number"
-                  min={1}
-                  value={p.minimum}
-                  onChange={(e) => edit({ minimum: +e.target.value })}
-                />
-              </label>
-            )}
-            {!keyset && (
-              <label>
-                Preview partition (from 1)
-                <input
-                  className={control}
-                  type="number"
-                  min={1}
-                  value={p.preview + 1}
-                  onChange={(e) => edit({ preview: +e.target.value - 1 })}
-                />
-              </label>
-            )}
-          </div>
-          <details className="space-y-2">
-            <summary className="cursor-pointer">Check source keys</summary>
-            <p className="text-xs">
-              Optional check across the underlying table. It can scan the entire
-              table and ignores query filters. A view can be used to narrow the
-              check.
-            </p>
-            {sql && (
-              <label>
-                Underlying table in this database
-                <input
-                  className={control}
-                  value={table}
-                  onChange={(e) => setTable(e.target.value)}
-                />
-              </label>
-            )}
-            {!keyset && (
-              <label>
-                Optional group columns
-                <input
-                  placeholder="rbsId, threadId"
-                  className={control}
-                  value={p.groups.join(",")}
-                  onChange={(e) =>
-                    edit({
-                      groups: e.target.value
-                        ? e.target.value.split(",").map((s) => s.trimStart())
-                        : [],
-                    })
-                  }
-                />
-              </label>
-            )}
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={checking}
-              onClick={audit}
-            >
-              {checking ? "Checking…" : "Check keys"}
-            </Button>
-            {report && <p role="status">{report}</p>}
-          </details>
-          <p className="text-xs">
-            Preview and Sample read one partition. Run with All starts at the
-            beginning. Partitioned jobs require a database destination.
-          </p>
         </>
       )}
     </section>
@@ -374,7 +467,11 @@ async function api(path: string, data?: unknown) {
     throw new Error(
       typeof result.detail === "string"
         ? result.detail
-        : JSON.stringify(result.detail),
+        : Array.isArray(result.detail)
+          ? result.detail
+              .map((e) => e.msg.replace(/^Value error, /, ""))
+              .join(" ")
+          : "Database request failed.",
     );
   return result;
 }
@@ -382,9 +479,7 @@ async function api(path: string, data?: unknown) {
 async function downloadSQLite(profile: string) {
   const picker = (
     window as Window & {
-      showSaveFilePicker?: (options: {
-        suggestedName: string;
-      }) => Promise<{
+      showSaveFilePicker?: (options: { suggestedName: string }) => Promise<{
         createWritable: () => Promise<WritableStream<Uint8Array>>;
       }>;
     }
@@ -694,6 +789,9 @@ export function DatabaseWizard({
     }
     if (step === 1) {
       if (!preview.length) {
+        if (query.partition?.kind === "keyset" && !query.partition.columns[0]) {
+          throw Error("Choose a unique integer ID or switch to single query.");
+        }
         P(
           await api("load", {
             source: query,
@@ -702,6 +800,7 @@ export function DatabaseWizard({
             size: 10,
           }),
         );
+        if (query.partition?.kind === "keyset") K(query.partition.columns[0]);
         return;
       }
       move(2);
@@ -886,7 +985,13 @@ export function DatabaseWizard({
                 engine={engines[source.profile]}
                 sql={sql}
                 change={(partition) => {
-                  S({ ...source, partition });
+                  const id =
+                    partition?.kind === "keyset" && partition.columns[0];
+                  const columns =
+                    !sql && id && !source.columns.includes(id)
+                      ? [...source.columns, id]
+                      : source.columns;
+                  S({ ...source, columns, partition });
                   if (partition) F(false);
                 }}
                 insert={() => {

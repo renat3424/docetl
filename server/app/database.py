@@ -41,11 +41,10 @@ class Source(BaseModel):
         if (
             self.partition
             and self.partition.kind == "keyset"
-            and (self.sql or self.partition.columns[0] not in self.columns)
+            and not self.sql
+            and self.partition.columns[0] not in self.columns
         ):
-            raise ValueError(
-                "Keyset requires a selected unique integer column in visual mode"
-            )
+            raise ValueError("Include the unique integer ID in your selected columns")
         if self.partition and not self.sql and not self.table:
             raise ValueError("Select a table or enter SQL")
         if self.start and self.end and self.end < self.start:
@@ -265,18 +264,81 @@ class Database:
             for r in con.execute("PRAGMA table_info(" + self.table(table) + ")")
         }
 
+    def _relation(self, con, source):
+        if source.sql:
+            if TOKEN in source.sql:
+                raise ValueError(
+                    "Remove {{partition_filter}} for automatic ID paging. Use the ID column returned by your query."
+                )
+            inner = checked_sql(source.sql, self.engine)
+            return f"(\n{inner}\n) AS dw_source", []
+        columns = self.columns(con, source.table)
+        if not source.columns or not set(source.columns) <= columns.keys():
+            raise ValueError("Select valid source columns")
+        terms = []
+        if source.date:
+            if source.date not in columns:
+                raise ValueError("Invalid date column")
+            date = self.quote(source.date)
+            if source.start:
+                terms.append(f"{date} >= '{source.start.isoformat()}'")
+            if source.end:
+                terms.append(
+                    f"{date} < '{(source.end + dt.timedelta(days=1)).isoformat()}'"
+                )
+
+        if source.partition and not set(source.partition.columns) <= columns.keys():
+            raise ValueError("Invalid partition column")
+        return self.table(source.table), terms
+
+    def resolve_bounds(self, source):
+        """Freeze only missing ID bounds using the same filtered relation as pages."""
+        p = source.partition
+        if not p or not p.needs_bounds:
+            return source
+        key = self.quote(p.columns[0])
+        with self.open() as con:
+            relation, terms = self._relation(con, source)
+            terms.append(f"{key} IS NOT NULL")
+            query = (
+                f"SELECT MIN({key}) AS dw_first, MAX({key}) AS dw_last "
+                f"FROM {relation} WHERE " + " AND ".join(terms)
+            )
+            if self.ch:
+                query += " HAVING count() > 0"
+            with closing(self.rows(con, query)) as rows:
+                bounds = next(rows, None)
+        if not bounds or bounds["dw_first"] is None:
+            raise ValueError(
+                "No matching rows with a non-null ID. Check your filters or choose a different ID."
+            )
+        first, last = bounds["dw_first"], bounds["dw_last"]
+        if type(first) is not int or type(last) is not int:
+            raise ValueError(
+                "Automatic paging needs an integer ID. Choose an integer column or use a single query."
+            )
+        frozen = Partition.model_validate(
+            {
+                **p.model_dump(),
+                "start": p.start or str(first),
+                "end": p.end or str(last + 1),
+            }
+        )
+        return source.model_copy(update={"partition": frozen})
+
     def read(self, source, cap=None, *, window=None):
         p = source.partition
+        keyset = p and p.kind == "keyset"
         if p and window is None:
             raise ValueError("A partitioned read requires explicit bounds")
         params = {}
         if p:
-            clause, params = predicate(self, p, window, bool(source.sql))
-            if p.kind == "keyset":
+            clause, params = predicate(self, p, window, bool(source.sql) and not keyset)
+            if keyset:
                 cap = min(cap or window.width + 1, window.width + 1)
         limit = min(filter(None, (source.limit, cap)), default=None)
         with self.open() as con:
-            if source.sql:
+            if source.sql and not keyset:
                 if p:
                     check_template(source.sql, self.engine)
                     sql = checked_sql(
@@ -288,35 +350,19 @@ class Database:
                 else:
                     sql = checked_sql(source.sql, self.engine, limit)
             else:
-                columns = self.columns(con, source.table)
-                if not source.columns or not set(source.columns) <= columns.keys():
-                    raise ValueError("Select valid source columns")
+                relation, terms = self._relation(con, source)
+                if self.ch and params:
+                    relation = relation.replace("%", "%%")
                 prefix = f"TOP {limit} " if self.ms and limit else ""
-                sql = (
-                    "SELECT "
-                    + prefix
-                    + ", ".join(map(self.quote, source.columns))
-                    + " FROM "
-                    + self.table(source.table)
+                fields = (
+                    "*" if source.sql else ", ".join(map(self.quote, source.columns))
                 )
-                terms = []
-                if source.date:
-                    if source.date not in columns:
-                        raise ValueError("Invalid date column")
-                    date = self.quote(source.date)
-                    if source.start:
-                        terms.append(f"{date} >= '{source.start.isoformat()}'")
-                    if source.end:
-                        terms.append(
-                            f"{date} < '{(source.end + dt.timedelta(days=1)).isoformat()}'"
-                        )
+                sql = f"SELECT {prefix}{fields} FROM {relation}"
                 if p:
-                    if not set(p.columns) <= columns.keys():
-                        raise ValueError("Invalid partition column")
                     terms.append(clause)
                 if terms:
                     sql += " WHERE " + " AND ".join(terms)
-                if p and p.kind == "keyset":
+                if keyset:
                     sql += " ORDER BY " + self.quote(p.columns[0])
                 if limit and not self.ms:
                     sql += f" LIMIT {limit}"
@@ -330,7 +376,9 @@ class Database:
                         if type(value) is not int or (
                             previous is not None and value <= previous
                         ):
-                            raise ValueError("Keyset requires a unique integer key")
+                            raise ValueError(
+                                f"Keyset requires a unique integer key. Check {p.columns[0]} for repeated values or use advanced ranges to keep repeated IDs together."
+                            )
                         if i > window.width:
                             break
                         previous = value

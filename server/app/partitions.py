@@ -22,6 +22,10 @@ class Partition(BaseModel):
     preview: int = Field(default=0, ge=0)
     groups: list[str] = []
 
+    @property
+    def needs_bounds(self):
+        return self.kind == "keyset" and (not self.start or not self.end)
+
     def bounds(self):
         if self.kind == "hash":
             return 0, self.size
@@ -48,9 +52,9 @@ class Partition(BaseModel):
 
     @model_validator(mode="after")
     def validate_bounds(self):
-        lo, hi = self.bounds()
-        if lo >= hi or self.minimum > self.size:
-            raise ValueError("Check partition bounds and minimum size")
+        self.start, self.end = self.start.strip(), self.end.strip()
+        if self.minimum > self.size:
+            raise ValueError("Minimum size cannot exceed the initial size")
         if self.kind != "hash" and len(self.columns) != 1:
             raise ValueError("Choose one range column")
         if self.kind == "keyset" and (self.size > 100000 or self.preview):
@@ -59,11 +63,25 @@ class Partition(BaseModel):
             )
         if not all(c.strip() for c in self.columns + self.groups):
             raise ValueError("Choose valid partition columns")
+        if self.kind in ("keyset", "number"):
+            for supplied in (self.start, self.end):
+                if supplied and not re.fullmatch(r"[+-]?[0-9]+", supplied):
+                    raise ValueError("ID bounds must be whole numbers")
+        if self.needs_bounds:
+            return self
+        if self.kind != "hash" and (not self.start or not self.end):
+            raise ValueError("Choose both the start and end of the range")
+        lo, hi = self.bounds()
+        if lo >= hi:
+            raise ValueError("The end must be greater than the start")
         if self.first(True).lo >= hi:
             raise ValueError("Preview partition outside the chosen range")
         return self
 
     def first(self, preview=False):
+        if preview and self.needs_bounds:
+            # Preview uses ORDER BY and LIMIT only. Freeze bounds at job launch.
+            return Window(0, self.size, 0)
         lo, hi = self.bounds()
         width = 1 if self.kind == "hash" else self.size
         return Window(lo + (self.preview * width if preview else 0), width, hi)
@@ -141,6 +159,20 @@ def predicate(db, p, window, custom):
     def bind(k):
         return f"%({k})s" if db.ms or db.ch else ":" + k
 
+    if p.kind == "keyset":
+        if p.needs_bounds:
+            terms = [f"{column} IS NOT NULL"]
+            values = {}
+            if p.start:
+                terms.append(f"{column} >= {bind('dw_lo')}")
+                values["dw_lo"] = int(p.start)
+            if p.end:
+                terms.append(f"{column} <= {bind('dw_hi')}")
+                values["dw_hi"] = int(p.end) - 1
+            return "(" + " AND ".join(terms) + ")", values
+        # The exclusive end can be 2**63. Bind the last representable ID.
+        params["dw_hi"] -= 1
+        return f"({column} >= {bind('dw_lo')} AND {column} <= {bind('dw_hi')})", params
     return f"({column} >= {bind('dw_lo')} AND {column} < {bind('dw_hi')})", params
 
 

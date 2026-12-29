@@ -182,6 +182,10 @@ def load(req: Load, store: Store = storage_dependency):
                     file.write(payload)
                 file.write(b"]")
             if not count:
+                if req.source.partition and req.source.partition.kind == "keyset":
+                    raise ValueError(
+                        "No matching rows with a non-null ID. Check your filters or choose a different ID."
+                    )
                 raise ValueError("No matching rows")
             if req.mode == "preview":
                 return json.loads(path.read_bytes())
@@ -381,9 +385,9 @@ def preflight(store, req):
         return {"strategy": "single", "estimated": None}
     from ..partitions import check_template, predicate
 
-    if req.source.sql:
+    if req.source.sql and part.kind != "keyset":
         check_template(req.source.sql, db.engine)
-    predicate(db, part, part.first(), bool(req.source.sql))
+    predicate(db, part, part.first(), bool(req.source.sql) and part.kind != "keyset")
     lo, hi = part.bounds()
     width = part.first().width
     return {
@@ -396,6 +400,10 @@ def preflight(store, req):
 
 @router.post("/jobs")
 def submit(req: Submission, check: bool = False, store: Store = storage_dependency):
+    with errors():
+        # A bounds query must not block other jobs or controls.
+        if req.source.partition and req.source.partition.needs_bounds:
+            req.source = store.database(req.source.profile).resolve_bounds(req.source)
     with errors(), lock:
         spec = req.model_dump(exclude={"config"}, mode="json")
         pipeline = yaml.safe_load(req.config)

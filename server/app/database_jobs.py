@@ -107,6 +107,13 @@ class Store:
         return Database(self.path, self.profile(name))
 
     def start(self, spec, secret=None):
+        source = Source(**spec["source"])
+        if source.partition and source.partition.needs_bounds:
+            spec["source"] = (
+                self.database(source.profile)
+                .resolve_bounds(source)
+                .model_dump(mode="json")
+            )
         run = str(uuid4())
         spec["src"] = self.profile(spec["source"]["profile"]).model_dump()
         spec["dst"] = self.profile(spec["target"]["profile"]).model_dump()

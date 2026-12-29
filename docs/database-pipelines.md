@@ -13,14 +13,18 @@ Use a trusted local installation with one FastAPI server process and persistent 
 
 ## Large sources
 
-In **Source extraction**, choose a fixed range of completed data. Enter an inclusive start and exclusive end. The optional visual date filter still applies separately. Range queries skip null keys. Bounds are fixed for the job, but the database may change between queries. Use a stable prepared table for an exact snapshot.
+**Automatic extraction** runs a single query when you leave the ID blank. For larger database jobs, select a stable unique integer ID in the visual builder or enter its output column name in SQL mode. The visual builder includes it in your selection. Automatic paging reads up to 5,000 rows per page by default. Rows are processed in ID order, even if your SQL specifies a different order. Only use SQL that can run as a subquery.
+
+Nullable integer columns such as ClickHouse `Nullable(Int64)` work when their non-null values are unique. Paging skips null IDs and stops if it encounters duplicate IDs. A customer ID often repeats across messages or conversations. Choose a unique result ID or use **Advanced settings** to keep a group together. For expensive aggregations, paging the final results can still require the database to compute the entire aggregation. Use the source filter below instead.
+
+**Advanced settings** lets you change the page size or enter a fixed range of completed data. Start is inclusive and end is exclusive. For ID pages, leave either or both bounds blank to discover them from the filtered source. Preview does not require a separate bounds query. The job saves its bounds at launch and reuses them on resume. The database may still change between queries. Use a stable prepared table for an exact snapshot.
 
 - **Date ranges** use whole minutes in database local time. For a day at a time use 1440. Choose a timestamp shared by every row in the same logical group.
 - **Integer ranges** use widths in IDs. Empty intervals are valid.
-- **Keyset pages** use a selected, unique, stable integer ID in visual mode. Pages are ordered by the ID and skip gaps automatically.
+- **Pages by unique integer ID** skip gaps automatically. The visual date filter applies to both range discovery and page reads.
 - **ClickHouse hash buckets** keep identical key combinations together. Use the complete conversation key, such as customer ID and thread ID. Each bucket may scan the entire table. Bucket counts stay fixed throughout a job.
 
-For SQL, insert `{{partition_filter}}` once in the source WHERE or PREWHERE, before the expensive aggregation. For example, choose **Date ranges**, select `threadStartTime`, and use this query against your own conversation table.
+For SQL with date ranges, integer ranges or hash buckets, insert `{{partition_filter}}` once in the source WHERE or PREWHERE, before the expensive aggregation. Automatic ID paging uses no placeholder. For example, choose **Date ranges**, select `threadStartTime`, and use this query against your own conversation table.
 
 ```sql
 SELECT customerId, threadId, threadStartTime, count(*) AS messageCount
